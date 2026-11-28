@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -24,6 +25,7 @@ type routeDialer struct {
 	source         netip.Addr
 	resolver       *net.Resolver
 	freshResolver  *net.Resolver
+	cache          *dnsCache
 	dnsTimeout     time.Duration
 	connectTimeout time.Duration
 }
@@ -64,20 +66,17 @@ func newRouteDialer(route Route, cfg Config) (*routeDialer, error) {
 		if strings.HasPrefix(network, "udp") {
 			local = net.UDPAddrFromAddrPort(source)
 		}
-		return (&net.Dialer{LocalAddr: local}).DialContext(ctx, network, address)
-	}
-	normal := dnsDialFunc(dialDNS)
-	var fresh dnsDialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := dialDNS(ctx, network, address)
+		conn, err := (&net.Dialer{LocalAddr: local}).DialContext(ctx, network, address)
 		if err == nil {
-			// Stop an outstanding DNS read when the probe is canceled.
-			// net.Resolver releases its exchange context after closing the connection.
+			// Unblock a DNS read when the probe or last lookup waiter cancels.
 			context.AfterFunc(ctx, func() { conn.Close() })
 		}
 		return conn, err
 	}
+	normal, fresh := dnsDialFunc(dialDNS), dnsDialFunc(dialDNS)
+	var cache *dnsCache
 	if cfg.DNSCache != nil {
-		cache, err := newDNSCache(*cfg.DNSCache)
+		cache, err = newDNSCache(*cfg.DNSCache)
 		if err != nil {
 			return nil, err
 		}
@@ -95,14 +94,15 @@ func newRouteDialer(route Route, cfg Config) (*routeDialer, error) {
 		source:         ip,
 		resolver:       resolver(normal),
 		freshResolver:  resolver(fresh),
+		cache:          cache,
 		dnsTimeout:     cfg.DNSTimeout,
 		connectTimeout: cfg.ConnectTimeout,
 	}, nil
 }
 
 func (d *routeDialer) resolve(ctx context.Context, host string, resolver *net.Resolver) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return []netip.Addr{ip.Unmap()}, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	family := "ip"
 	if d.source.Is4() {
@@ -117,6 +117,22 @@ func (d *routeDialer) resolve(ctx context.Context, host string, resolver *net.Re
 
 func (d *routeDialer) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	return d.dial(ctx, network, address, d.resolver)
+}
+
+// net/http can detach a pooled dial from its request. The extra resolution
+// and redial need both the transport cancellation and the request's budget.
+func (r *dialRequest) refreshContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	var cancel context.CancelFunc
+	if deadline, ok := r.ctx.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	stop := context.AfterFunc(r.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (d *routeDialer) probe(ctx context.Context, target string) error {
@@ -143,11 +159,57 @@ func (d *routeDialer) dial(ctx context.Context, network, address string, resolve
 	if err != nil {
 		return nil, err
 	}
-	ips, err := d.resolve(ctx, host, resolver)
+	ips, hit, err := d.lookup(ctx, host, resolver, nil)
 	if err != nil {
 		return nil, &dialError{stage: "DNS lookup", err: err}
 	}
+	conn, firstErr := d.connect(ctx, network, host, port, ips)
+	if firstErr == nil || hit == nil || ctx.Err() != nil || errors.Is(firstErr, syscall.EADDRNOTAVAIL) {
+		return conn, firstErr
+	}
+	if request, _ := ctx.Value(requestContextKey{}).(*dialRequest); request != nil {
+		if request.connection.Load() != nil {
+			return nil, firstErr
+		}
+		if err := request.ctx.Err(); err != nil {
+			return nil, err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = request.refreshContext(ctx)
+		defer cancel()
+	}
+	refreshed, _, err := d.lookup(ctx, host, resolver, hit)
+	if err != nil {
+		return nil, errors.Join(&dialError{stage: "DNS refresh", err: err}, firstErr)
+	}
+	untried := newAddresses(ips, refreshed)
+	if len(untried) == 0 {
+		return nil, firstErr
+	}
+	conn, err = d.connect(ctx, network, host, port, untried)
+	if err != nil {
+		return nil, errors.Join(err, firstErr)
+	}
+	return conn, nil
+}
 
+func newAddresses(previous, current []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]bool, len(previous))
+	for _, ip := range previous {
+		seen[ip.Unmap()] = true
+	}
+	var addresses []netip.Addr
+	for _, ip := range current {
+		ip = ip.Unmap()
+		if !seen[ip] {
+			addresses = append(addresses, ip)
+			seen[ip] = true
+		}
+	}
+	return addresses
+}
+
+func (d *routeDialer) connect(ctx context.Context, network, host, port string, ips []netip.Addr) (net.Conn, error) {
 	dialer := net.Dialer{}
 	if d.source.IsValid() {
 		dialer.LocalAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(d.source, 0))

@@ -18,8 +18,13 @@ import (
 // DNSCacheConfig enables positive DNS caching on each configured source route.
 // Zero values select a one-minute upper bound and 256 entries per route.
 type DNSCacheConfig struct {
-	MaxTTL     time.Duration
-	MaxEntries int
+	MaxTTL     time.Duration // Upper bound when following DNS TTLs. Defaults to one minute.
+	MaxEntries int           // Maximum entries per route. Defaults to 256.
+
+	// MaxAddressAge explicitly enables reusing positive addresses for this long
+	// after a DNS answer, overriding its TTL and MaxTTL. Zero follows DNS TTLs.
+	// A zero-TTL answer is always used only for the current lookup.
+	MaxAddressAge time.Duration
 }
 
 type dnsKey struct {
@@ -58,13 +63,14 @@ type dnsCache struct {
 	mu      sync.Mutex
 	entries map[dnsKey]*list.Element
 	pending map[dnsKey]*dnsFlight
+	lookups map[lookupKey]*addressLookup
 	recent  list.List
 }
 
 type dnsFlight struct{ users, version uint64 }
 
 func newDNSCache(cfg DNSCacheConfig) (*dnsCache, error) {
-	if cfg.MaxTTL < 0 || cfg.MaxEntries < 0 {
+	if cfg.MaxTTL < 0 || cfg.MaxEntries < 0 || cfg.MaxAddressAge < 0 {
 		return nil, errors.New("pnhttp: DNS cache limits must be nonnegative")
 	}
 	if cfg.MaxTTL == 0 {
@@ -73,22 +79,37 @@ func newDNSCache(cfg DNSCacheConfig) (*dnsCache, error) {
 	if cfg.MaxEntries == 0 {
 		cfg.MaxEntries = 256
 	}
-	return &dnsCache{cfg: cfg, entries: make(map[dnsKey]*list.Element), pending: make(map[dnsKey]*dnsFlight)}, nil
+	return &dnsCache{
+		cfg:     cfg,
+		entries: make(map[dnsKey]*list.Element),
+		pending: make(map[dnsKey]*dnsFlight),
+		lookups: make(map[lookupKey]*addressLookup),
+	}, nil
 }
 
-func (c *dnsCache) begin(key dnsKey, fresh bool) ([]byte, uint64) {
+func (c *dnsCache) begin(key dnsKey, fresh bool, lookup *addressLookup) ([]byte, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var hit *dnsEntry
 	if e := c.entries[key]; e != nil {
-		item := e.Value.(dnsEntry)
-		if time.Now().Before(item.expires) {
-			if !fresh {
-				c.recent.MoveToFront(e)
-				return item.answer, 0
-			}
-		} else {
-			c.remove(e)
+		item := e.Value.(*dnsEntry)
+		if !fresh && lookup != nil && lookup.failed != nil {
+			// A concurrent refresh may already have replaced the failed
+			// answer. Only that newer generation may satisfy this retry.
+			fresh = item == lookup.failed || key != lookup.failed.key
 		}
+		if !time.Now().Before(item.expires) {
+			c.remove(e)
+		} else if !fresh {
+			hit = item
+			c.recent.MoveToFront(e)
+		}
+	}
+	if lookup != nil {
+		lookup.hit.Store(hit)
+	}
+	if hit != nil {
+		return hit.answer, 0
 	}
 	f := c.pending[key]
 	if f == nil {
@@ -111,7 +132,7 @@ func (c *dnsCache) end(key dnsKey) {
 }
 
 func (c *dnsCache) remove(e *list.Element) {
-	delete(c.entries, e.Value.(dnsEntry).key)
+	delete(c.entries, e.Value.(*dnsEntry).key)
 	c.recent.Remove(e)
 }
 
@@ -128,7 +149,11 @@ func (c *dnsCache) put(key dnsKey, version uint64, answer []byte, ttl time.Durat
 		}
 		return
 	}
-	item := dnsEntry{key, bytes.Clone(answer), time.Now().Add(min(ttl, c.cfg.MaxTTL))}
+	age := min(ttl, c.cfg.MaxTTL)
+	if c.cfg.MaxAddressAge > 0 {
+		age = c.cfg.MaxAddressAge
+	}
+	item := &dnsEntry{key, bytes.Clone(answer), time.Now().Add(age)}
 	if e := c.entries[key]; e != nil {
 		e.Value = item
 		c.recent.MoveToFront(e)
@@ -184,7 +209,8 @@ func (x *dnsExchange) Write(p []byte) (int, error) {
 		if err == nil && q.Class == dnsmessage.ClassINET && (q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeAAAA) && parser.SkipQuestion() == dnsmessage.ErrSectionDone {
 			x.id, x.question = header.ID, q
 			x.key = questionKey(x.server, query)
-			answer, version := x.cache.begin(x.key, x.fresh)
+			lookup, _ := x.ctx.Value(lookupContextKey{}).(*addressLookup)
+			answer, version := x.cache.begin(x.key, x.fresh, lookup)
 			x.version = version
 			if answer != nil {
 				frame := bytes.Clone(answer)

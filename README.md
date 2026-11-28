@@ -134,7 +134,7 @@ defer resp.Body.Close()
 
 带请求体的调用需要 `Request.GetBody` 才能在下一条线路重建请求体。`http.NewRequest` 会为 `*bytes.Buffer`、`*bytes.Reader` 和 `*strings.Reader` 自动设置该函数，适合普通 JSON POST。其他请求体可由调用方提供 `GetBody`。请求体无法重建时，返回包含原线路失败原因的错误。
 
-`DNSTimeout` 和 `ConnectTimeout` 分别约束单条线路的解析和 TCP 建连，默认各 5 秒。请求总预算由 `http.Client.Timeout` 或请求上下文截止时间控制，所有线路共享剩余时间。取消请求会停止后续尝试。
+`DNSTimeout` 限制每轮 DNS 解析，`ConnectTimeout` 限制一组候选 IP 的 TCP 建连，两者默认各 5 秒。原出口的 DNS 刷新、新地址建连以及跨线路回退，都受同一个 `http.Client.Timeout` 或请求上下文截止时间约束。取消请求会停止后续尝试。
 
 ## 出口健康管理与 DNS 缓存
 
@@ -190,7 +190,19 @@ defer resp.Body.Close()
 
 `DNSCache: &pnhttp.DNSCacheConfig{}` 为每条配置线路启用独立的正向缓存，默认每条 256 项，按最近使用淘汰。显式指定 DNS 和沿用系统 DNS 服务器的线路都适用。缓存按实际 DNS 服务器和查询区分域名与记录类型，保留完整地址集合。Go 解析器仍负责 hosts、搜索域及 UDP 截断后的 TCP 重查。系统回退使用 `net.DefaultResolver`。
 
-有效期取应答中地址记录、CNAME 链的最短 TTL 与 `MaxTTL` 的较小值，默认上限 1 分钟。TTL 为零只用于当次，失败结果不缓存。hosts 和目标 IP 字面量沿用原解析路径。过期后的下一次查询会重新解析，已有 HTTP 连接可继续复用。主动探测和冷却后的恢复验证都会发起新的解析，取得的有效 DNS 应答可供之后的业务请求复用。
+默认按 DNS 的有效期复用地址，取应答中地址记录、CNAME 链的最短 TTL 和 `MaxTTL` 的较小值。`MaxTTL` 默认 1 分钟。TTL 为零的地址只用于本次解析。hosts 和目标 IP 字面量沿用原解析路径。主动探测和冷却后的恢复验证都会重新解析，有效应答可供后续请求使用。
+
+**缓存地址建连失败时，先在原出口刷新。** 新建 TCP 连接时，pnHttp 在建连预算内依次尝试缓存的候选 IP。全部失败且请求仍有时间，就用原出口的源 IP 和 DNS 配置重新解析一次。解析出新 IP 时，只尝试本轮还没试过的地址。地址相同或刷新后仍失败，才按已有回退配置处理。同一出口、同一域名、同一版缓存的并发失败共用一次刷新。
+
+首次实时解析后建连失败，或本机无法绑定配置的源 IP 时，直接按已有回退配置处理。HTTP 503、TLS 错误和请求发送后的读写错误交给调用方处理。
+
+**需要长时间复用地址时**，可以在传给 `NewTransport` 的 `pnhttp.Config` 上设置最长复用时间。例如，业务接受新连接最多延后 5 分钟跟随 DNS 切换时，可这样配置。
+
+```go
+cfg.DNSCache = &pnhttp.DNSCacheConfig{MaxAddressAge: 5 * time.Minute}
+```
+
+`MaxAddressAge` 为正值时，以该时长代替 TTL 和 `MaxTTL` 计算正向地址的到期时间，从最近一次实际收到有效 DNS 应答时起算。缓存命中和 HTTP 请求成功都不会续期。到期后的下一次新建连接会重新解析，已有连接仍可复用。`MaxAddressAge` 为零时遵守 DNS TTL，负值会在创建 Transport 时报错。两种模式都会清除刷新时明确返回域名不存在、无对应地址或零 TTL 的旧条目，临时 DNS 错误不会延长旧条目的期限。
 
 ## 观察实际出口
 

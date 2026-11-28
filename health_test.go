@@ -275,6 +275,7 @@ func TestHealthCacheAndProbeConfigValidation(t *testing.T) {
 	for _, cfg := range []pnhttp.Config{
 		{Health: &pnhttp.HealthConfig{FailureThreshold: -1}}, {Health: &pnhttp.HealthConfig{Cooldown: -1}},
 		{DNSCache: &pnhttp.DNSCacheConfig{MaxTTL: -1}}, {DNSCache: &pnhttp.DNSCacheConfig{MaxEntries: -1}},
+		{DNSCache: &pnhttp.DNSCacheConfig{MaxAddressAge: -1}},
 		{ActiveProbe: &pnhttp.ProbeConfig{}}, {ActiveProbe: &pnhttp.ProbeConfig{Targets: []string{"host:0"}}},
 		{ActiveProbe: &pnhttp.ProbeConfig{Targets: []string{"https://host/path"}}},
 	} {

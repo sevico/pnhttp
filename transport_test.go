@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -233,6 +234,9 @@ func TestHTTPResponseAndPostWriteFailureDoNotSwitchRoutes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var delivered atomic.Int32
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					return // Warm the DNS cache before the POST.
+				}
 				_, _ = io.Copy(io.Discard, r.Body)
 				delivered.Add(1)
 				if tc.close {
@@ -248,12 +252,23 @@ func TestHTTPResponseAndPostWriteFailureDoNotSwitchRoutes(t *testing.T) {
 			}))
 			t.Cleanup(s.Close)
 			var calls int
+			var queries atomic.Int32
+			ns := listenDNS(t, func(netip.Addr) (netip.Addr, bool) {
+				queries.Add(1)
+				return netip.MustParseAddr("127.0.0.1"), true
+			})
 			client := newClient(t, pnhttp.Config{
-				Routes:       []pnhttp.Route{{Name: "a", SourceIP: "127.0.0.2"}, {Name: "b", SourceIP: "127.0.0.3"}},
+				Routes:   []pnhttp.Route{{Name: "a", SourceIP: "127.0.0.2", DNSServer: ns}, {Name: "b", SourceIP: "127.0.0.3", DNSServer: ns}},
+				DNSCache: &pnhttp.DNSCacheConfig{}, DisableKeepAlives: true,
 				TryNextRoute: true, FallbackToSystem: true,
 				OnAttempt: func(context.Context, pnhttp.Attempt) { calls++ },
 			})
-			resp, err := client.Post(s.URL, "text/plain", strings.NewReader("single delivery"))
+			target := withHost(t, s.URL, "post.pnhttp.test.").String()
+			if _, err := get(pnhttp.WithRoute(context.Background(), "a"), client, target); err != nil {
+				t.Fatal(err)
+			}
+			calls = 0
+			resp, err := client.Post(target, "text/plain", strings.NewReader("single delivery"))
 			if tc.close {
 				if err == nil {
 					resp.Body.Close()
@@ -268,8 +283,8 @@ func TestHTTPResponseAndPostWriteFailureDoNotSwitchRoutes(t *testing.T) {
 					t.Fatal(resp.Status)
 				}
 			}
-			if n := delivered.Load(); n != 1 || calls != 1 {
-				t.Fatalf("delivered=%d attempts=%d", n, calls)
+			if n := delivered.Load(); n != 1 || calls != 1 || queries.Load() != 1 {
+				t.Fatalf("delivered=%d attempts=%d DNS=%d", n, calls, queries.Load())
 			}
 		})
 	}
@@ -292,12 +307,18 @@ func TestFailedRedialAfterReuseStaysOnOriginalRoute(t *testing.T) {
 	}))
 	t.Cleanup(s.Close)
 	var attempts []pnhttp.Attempt
+	var queries atomic.Int32
+	ns := listenDNS(t, func(netip.Addr) (netip.Addr, bool) {
+		queries.Add(1)
+		return netip.MustParseAddr("127.0.0.1"), true
+	})
 	client := newClient(t, pnhttp.Config{
-		Routes:       []pnhttp.Route{{Name: "a", SourceIP: "127.0.0.2"}, {Name: "b", SourceIP: "127.0.0.3"}},
-		TryNextRoute: true, FallbackToSystem: true,
+		Routes:   []pnhttp.Route{{Name: "a", SourceIP: "127.0.0.2", DNSServer: ns}, {Name: "b", SourceIP: "127.0.0.3", DNSServer: ns}},
+		DNSCache: &pnhttp.DNSCacheConfig{}, TryNextRoute: true, FallbackToSystem: true,
 		OnAttempt: func(_ context.Context, a pnhttp.Attempt) { attempts = append(attempts, a) },
 	})
-	if _, err := get(pnhttp.WithRoute(context.Background(), "a"), client, s.URL+"/warm"); err != nil {
+	target := withHost(t, s.URL, "redial.pnhttp.test.").String()
+	if _, err := get(pnhttp.WithRoute(context.Background(), "a"), client, target+"/warm"); err != nil {
 		t.Fatal(err)
 	}
 	// The existing connection still accepts a request. net/http retries the
@@ -305,13 +326,13 @@ func TestFailedRedialAfterReuseStaysOnOriginalRoute(t *testing.T) {
 	if err := s.Listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, err := get(context.Background(), client, s.URL+"/observed")
+	_, err := get(context.Background(), client, target+"/observed")
 	var opErr *net.OpError
 	if !errors.As(err, &opErr) || opErr.Op != "dial" || delivered.Load() != 1 {
 		t.Fatalf("expected one delivery followed by a failed TCP redial, deliveries=%d err=%v", delivered.Load(), err)
 	}
-	if len(attempts) != 2 || attempts[1].Route != "a" || !attempts[1].Reused || attempts[1].Fallback {
-		t.Fatalf("unexpected attempts %+v", attempts)
+	if len(attempts) != 2 || attempts[1].Route != "a" || !attempts[1].Reused || attempts[1].Fallback || queries.Load() != 1 {
+		t.Fatalf("unexpected attempts %+v, DNS=%d", attempts, queries.Load())
 	}
 }
 

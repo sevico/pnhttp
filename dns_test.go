@@ -28,6 +28,17 @@ import (
 // choose different answers per route, or drop a query to exercise a timeout.
 func listenDNS(t *testing.T, lookup func(netip.Addr) (netip.Addr, bool)) string {
 	t.Helper()
+	return listenDNSPackets(t, func(peer netip.Addr, query []byte) []byte {
+		ip, reply := lookup(peer)
+		if !reply {
+			return nil
+		}
+		return dnsResponse(query, 30, ip)
+	})
+}
+
+func listenDNSPackets(t *testing.T, reply func(netip.Addr, []byte) []byte) string {
+	t.Helper()
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -41,11 +52,8 @@ func listenDNS(t *testing.T, lookup func(netip.Addr) (netip.Addr, bool)) string 
 			if err != nil {
 				return
 			}
-			ip, reply := lookup(peer.Addr().Unmap())
-			if reply {
-				if packet := dnsResponse(buf[:n], ip); packet != nil {
-					_, _ = conn.WriteToUDPAddrPort(packet, peer)
-				}
+			if packet := reply(peer.Addr().Unmap(), buf[:n]); packet != nil {
+				_, _ = conn.WriteToUDPAddrPort(packet, peer)
 			}
 		}
 	}()
@@ -56,8 +64,8 @@ func listenDNS(t *testing.T, lookup func(netip.Addr) (netip.Addr, bool)) string 
 	return conn.LocalAddr().String()
 }
 
-// Copy the question and emit one address record, or NXDOMAIN for an invalid IP.
-func dnsResponse(query []byte, ip netip.Addr) []byte {
+// Copy the question and emit matching addresses, or NXDOMAIN for an invalid IP.
+func dnsResponse(query []byte, ttl uint32, ips ...netip.Addr) []byte {
 	if len(query) < 12 || binary.BigEndian.Uint16(query[4:6]) != 1 {
 		return nil
 	}
@@ -72,21 +80,25 @@ func dnsResponse(query []byte, ip netip.Addr) []byte {
 	resp := slices.Clone(query[:end])
 	binary.BigEndian.PutUint16(resp[2:4], 0x8180)
 	clear(resp[6:12]) // The query may contain an EDNS additional record.
-	if !ip.IsValid() {
+	if len(ips) == 1 && !ips[0].IsValid() {
 		resp[3] |= 3
 		return resp
 	}
 	qtype := binary.BigEndian.Uint16(resp[end-4 : end-2])
-	if !((qtype == 1 && ip.Is4()) || (qtype == 28 && ip.Is6())) {
-		return resp
+	var count uint16
+	for _, ip := range ips {
+		if (qtype == 1 && ip.Is4()) || (qtype == 28 && ip.Is6()) {
+			count++
+			resp = append(resp, 0xc0, 0x0c) // NAME points to the question.
+			resp = binary.BigEndian.AppendUint16(resp, qtype)
+			resp = binary.BigEndian.AppendUint16(resp, 1)
+			resp = binary.BigEndian.AppendUint32(resp, ttl)
+			resp = binary.BigEndian.AppendUint16(resp, uint16(len(ip.AsSlice())))
+			resp = append(resp, ip.AsSlice()...)
+		}
 	}
-	binary.BigEndian.PutUint16(resp[6:8], 1)
-	resp = append(resp, 0xc0, 0x0c) // NAME points to the question.
-	resp = binary.BigEndian.AppendUint16(resp, qtype)
-	resp = binary.BigEndian.AppendUint16(resp, 1)
-	resp = binary.BigEndian.AppendUint32(resp, 30)
-	resp = binary.BigEndian.AppendUint16(resp, uint16(len(ip.AsSlice())))
-	return append(resp, ip.AsSlice()...)
+	binary.BigEndian.PutUint16(resp[6:8], count)
+	return resp
 }
 
 func withHost(t *testing.T, serverURL, host string) *url.URL {
@@ -241,16 +253,24 @@ func TestTLSFailureIsFinal(t *testing.T) {
 	s.StartTLS()
 	t.Cleanup(s.Close)
 	calls := 0
+	var queries atomic.Int32
+	ns := listenDNS(t, func(netip.Addr) (netip.Addr, bool) {
+		queries.Add(1)
+		return netip.MustParseAddr("127.0.0.1"), true
+	})
 	client := newClient(t, pnhttp.Config{
-		Routes:       []pnhttp.Route{{Name: "a", SourceIP: "127.0.0.2"}, {Name: "b", SourceIP: "127.0.0.3"}},
-		TryNextRoute: true, FallbackToSystem: true,
+		Routes:   []pnhttp.Route{{Name: "a", SourceIP: "127.0.0.2", DNSServer: ns}, {Name: "b", SourceIP: "127.0.0.3", DNSServer: ns}},
+		DNSCache: &pnhttp.DNSCacheConfig{}, TryNextRoute: true, FallbackToSystem: true,
 		TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()},
 		OnAttempt:       func(context.Context, pnhttp.Attempt) { calls++ },
 	})
-	_, err := get(context.Background(), client, s.URL)
-	var certErr x509.UnknownAuthorityError
-	if !errors.As(err, &certErr) || calls != 1 {
-		t.Fatalf("attempts=%d, TLS error=%v", calls, err)
+	target := withHost(t, s.URL, "example.com.").String()
+	for i, ctx := range []context.Context{pnhttp.WithRoute(context.Background(), "a"), context.Background()} {
+		_, err := get(ctx, client, target)
+		var certErr x509.UnknownAuthorityError
+		if !errors.As(err, &certErr) || calls != i+1 || queries.Load() != 1 {
+			t.Fatalf("attempts=%d DNS=%d TLS error=%v", calls, queries.Load(), err)
+		}
 	}
 }
 

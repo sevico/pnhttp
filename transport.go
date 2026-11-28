@@ -39,7 +39,7 @@ type Config struct {
 	DisableKeepAlives bool
 	Health            *HealthConfig   // Passive detection on configured routes.
 	ActiveProbe       *ProbeConfig    // Enables health tracking and periodic DNS/TCP checks.
-	DNSCache          *DNSCacheConfig // Positive answers with a verified TTL.
+	DNSCache          *DNSCacheConfig // Per-route DNS caching and optional longer address reuse.
 
 	// OnAttempt runs after each route attempt, before the next attempt or
 	// response body read. It may run concurrently for different requests.
@@ -58,6 +58,12 @@ type Attempt struct {
 }
 
 type routeKey struct{}
+type requestContextKey struct{}
+
+type dialRequest struct {
+	ctx        context.Context
+	connection atomic.Pointer[httptrace.GotConnInfo]
+}
 
 // WithRoute pins a request to a configured route name. TryNextRoute only applies
 // to unpinned requests. FallbackToSystem still applies when explicitly enabled.
@@ -302,14 +308,18 @@ func (t *Transport) attempt(r *outlet, req *http.Request, body io.ReadCloser, fa
 	// A pooled connection may already have handled this request before net/http
 	// attempts a fresh dial. A final dial error alone cannot establish that no
 	// HTTP bytes were sent. GotConn covers both HTTP/1 and HTTP/2.
-	var connection atomic.Pointer[httptrace.GotConnInfo]
+	request := &dialRequest{ctx: req.Context()}
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		connection.Store(&info)
+		request.connection.Store(&info)
 	}}
-	wireReq := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	wireCtx := httptrace.WithClientTrace(req.Context(), trace)
+	if r.dialer != nil && r.dialer.cache != nil {
+		wireCtx = context.WithValue(wireCtx, requestContextKey{}, request)
+	}
+	wireReq := req.WithContext(wireCtx)
 	wireReq.Body = body
 	resp, err := r.pool.RoundTrip(wireReq)
-	info := connection.Load()
+	info := request.connection.Load()
 	var dialErr *dialError
 	mayFallback := info == nil && errors.As(err, &dialErr)
 	if t.passive && r != t.system && target != "" && req.Context().Err() == nil {

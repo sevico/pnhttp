@@ -89,7 +89,7 @@ func TestPositiveTTLAndCacheBounds(t *testing.T) {
 				t.Fatal(err)
 			}
 			key := questionKey("server", query)
-			_, v := cache.begin(key, false)
+			_, v := cache.begin(key, false, nil)
 			x := dnsExchange{cache: cache, key: key, id: 42, question: q, version: v}
 			m := wireAnswer(t, query, 30)
 			tc.change(&m)
@@ -110,7 +110,7 @@ func TestPositiveTTLAndCacheBounds(t *testing.T) {
 			if e == nil {
 				t.Fatal("positive answer was not cached")
 			}
-			item := e.Value.(dnsEntry)
+			item := e.Value.(*dnsEntry)
 			if item.expires.Before(start.Add(tc.ttl)) || item.expires.After(time.Now().Add(tc.ttl)) || !bytes.Equal(p, item.answer) {
 				t.Fatalf("wrong expiry or changed address list: %+v", item)
 			}
@@ -118,26 +118,25 @@ func TestPositiveTTLAndCacheBounds(t *testing.T) {
 	}
 	cache, _ := newDNSCache(DNSCacheConfig{MaxEntries: 1})
 	a, b := dnsKey{"server", "A"}, dnsKey{"server", "B"}
-	_, old := cache.begin(a, false)
-	_, fresh := cache.begin(a, true)
+	_, old := cache.begin(a, false, nil)
+	_, fresh := cache.begin(a, true, nil)
 	cache.put(a, fresh, []byte("fresh"), time.Second)
 	cache.end(a)
 	cache.put(a, old, []byte("old"), time.Second)
 	cache.end(a)
-	if buf, _ := cache.begin(a, false); string(buf) != "fresh" {
+	if buf, _ := cache.begin(a, false, nil); string(buf) != "fresh" {
 		t.Fatal("late reply overwrote a fresh lookup")
 	}
-	_, v := cache.begin(b, false)
+	_, v := cache.begin(b, false, nil)
 	cache.put(b, v, []byte("B"), time.Second)
 	cache.end(b)
 	if len(cache.entries) != 1 || cache.entries[a] != nil {
 		t.Fatal("cache capacity exceeded")
 	}
 	// Expiry is independent of LRU access and does not need a background timer.
-	entry := cache.entries[b].Value.(dnsEntry)
+	entry := cache.entries[b].Value.(*dnsEntry)
 	entry.expires = time.Now().Add(-time.Second)
-	cache.entries[b].Value = entry
-	if buf, _ := cache.begin(b, false); buf != nil {
+	if buf, _ := cache.begin(b, false, nil); buf != nil {
 		t.Fatal("expired address returned")
 	}
 	cache.end(b)
@@ -148,17 +147,17 @@ func TestFreshDNSErrorDoesNotExtendOrReplaceValidAnswer(t *testing.T) {
 	cache, _ := newDNSCache(DNSCacheConfig{})
 	key := questionKey("server", query)
 	record := func(m dnsmessage.Message, fresh bool) {
-		_, version := cache.begin(key, fresh)
+		_, version := cache.begin(key, fresh, nil)
 		x := dnsExchange{cache: cache, key: key, id: 42, question: q, version: version}
 		x.remember(packed(t, m))
 		x.Close()
 	}
 	record(wireAnswer(t, query, 10), false)
-	old := cache.entries[key].Value.(dnsEntry)
+	old := *cache.entries[key].Value.(*dnsEntry)
 	m := wireAnswer(t, query, 30)
 	m.RCode = dnsmessage.RCodeServerFailure
 	record(m, true)
-	now := cache.entries[key].Value.(dnsEntry)
+	now := cache.entries[key].Value.(*dnsEntry)
 	if !now.expires.Equal(old.expires) || !bytes.Equal(now.answer, old.answer) {
 		t.Fatal("temporary outage replaced the unexpired answer")
 	}
@@ -241,14 +240,23 @@ func TestCacheWithSystemSuppliedServerAndTCP(t *testing.T) {
 		return routeDial(ctx, network, tcp.Addr().String())
 	}
 	want := []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}
-	for _, host := range []string{"system.pnhttp.test.", "SYSTEM.pnhttp.test."} {
-		got, err := d.resolve(context.Background(), host, d.resolver)
+	var cached *dnsEntry
+	for i, host := range []string{"system.pnhttp.test.", "SYSTEM.pnhttp.test."} {
+		got, hit, err := d.lookup(context.Background(), host, d.resolver, nil)
 		if err != nil || !slices.Equal(got, want) {
 			t.Fatalf("got %v, %v", got, err)
 		}
+		if (hit != nil) != (i == 1) {
+			t.Fatalf("lookup %d, cache hit=%t", i, hit != nil)
+		}
+		cached = hit
 	}
 	if packets.Load() != 1 || streams.Load() != 1 {
 		t.Fatalf("UDP=%d TCP=%d", packets.Load(), streams.Load())
+	}
+	got, _, err := d.lookup(context.Background(), "system.pnhttp.test.", d.resolver, cached)
+	if err != nil || !slices.Equal(got, want) || packets.Load() != 2 || streams.Load() != 2 {
+		t.Fatalf("refresh: got=%v err=%v UDP=%d TCP=%d", got, err, packets.Load(), streams.Load())
 	}
 }
 
@@ -261,9 +269,9 @@ func TestDNSCacheHonorsHostsAndIPv6(t *testing.T) {
 	raw := d.resolver.Dial
 	d.resolver.Dial = func(ctx context.Context, n, a string) (net.Conn, error) { dials.Add(1); return raw(ctx, n, a) }
 	for i := 0; i < 2; i++ {
-		got, e := d.resolve(context.Background(), "localhost", d.resolver)
-		if e != nil || len(got) == 0 {
-			t.Fatalf("hosts: %v %v", got, e)
+		got, hit, e := d.lookup(context.Background(), "localhost", d.resolver, nil)
+		if e != nil || len(got) == 0 || hit != nil {
+			t.Fatalf("hosts: %v %v, cache hit=%t", got, e, hit != nil)
 		}
 	}
 	if dials.Load() != 0 {
@@ -273,7 +281,7 @@ func TestDNSCacheHonorsHostsAndIPv6(t *testing.T) {
 	q6, question6 := wireQuery(t, "family.example.", dnsmessage.TypeAAAA)
 	q4, _ := wireQuery(t, "family.example.", dnsmessage.TypeA)
 	k6 := questionKey("server", q6)
-	_, v := cache.begin(k6, false)
+	_, v := cache.begin(k6, false, nil)
 	x := dnsExchange{cache: cache, key: k6, question: question6, id: 42, version: v}
 	x.remember(packed(t, wireAnswer(t, q6, 6)))
 	x.Close()
