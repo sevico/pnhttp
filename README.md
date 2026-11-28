@@ -1,17 +1,74 @@
 # pnHttp
 
-pnHttp 是一个多出口 HTTP/HTTPS 客户端库。它实现 Go 标准库的 `http.RoundTripper`，支持固定源 IP、按请求权重选线和按出口复用连接。模块路径为 `pnHttp`，包名为 `pnhttp`，兼容 Go 1.22.2。可选的出口健康管理与 DNS 缓存分别配置。
+pnHttp 是一个面向公网环境的 Go HTTP 客户端库。调用第三方 API、发送 Webhook 或下载公网资源时，你可以指定请求使用的本机源 IP，然后照常用标准库的 `http.Client` 发送 HTTP 或 HTTPS 请求。
 
-## 使用
+服务器有多个公网出口时，可以为单次请求指定线路，也可以让请求按权重分配到各个出口。每个出口独立复用连接，业务可按需开启故障回退、健康探测和 DNS 缓存。
 
-在相邻的 Go 模块中本地试用时，在调用方代码中导入 `"pnHttp"`，然后在调用方模块目录执行以下命令。
+## 安装
+
+使用 Go 1.22.2 或更高版本，在调用方模块目录执行以下命令。
 
 ```bash
-go mod edit -require=pnHttp@v0.0.0 -replace=pnHttp=../pnHttp
-go mod tidy
+go get github.com/sevico/pnhttp
 ```
 
-在进程中创建并复用一个客户端。下面的源 IP 和 DNS 地址需替换为本机的线路配置。省略 `DNSServer` 时，该线路使用操作系统配置的 DNS 服务器。
+## 发送第一个公网请求
+
+将下面的程序保存为 `main.go`，把命令中的 `192.0.2.10` 换成本机用于出网的网卡地址。程序会向目标 URL 发送 GET 请求，打印 HTTP 状态并输出响应体。若经过 NAT，公网服务看到的是 NAT 转换后的地址。
+
+```bash
+go run main.go 192.0.2.10 https://example.com/
+```
+
+```go
+package main
+
+import (
+    "io"
+    "log"
+    "net/http"
+    "os"
+    "time"
+
+    "github.com/sevico/pnhttp"
+)
+
+func main() {
+    if len(os.Args) != 3 {
+        log.Fatal("请依次传入本机源 IP 和目标 URL")
+    }
+    if err := get(os.Args[1], os.Args[2]); err != nil {
+        log.Fatal(err)
+    }
+}
+
+func get(sourceIP, url string) error {
+    transport, err := pnhttp.NewTransport(pnhttp.Config{
+        Routes: []pnhttp.Route{{Name: "public", SourceIP: sourceIP}},
+    })
+    if err != nil {
+        return err
+    }
+    defer transport.Close()
+
+    client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+    resp, err := client.Get(url)
+    if err != nil {
+        return err
+    }
+    defer resp.Body.Close()
+
+    log.Print(resp.Status)
+    _, err = io.Copy(os.Stdout, resp.Body)
+    return err
+}
+```
+
+在常驻服务中，启动时创建一次 `transport` 和 `client`，后续请求共用该客户端，退出时再调用 `transport.Close()`。
+
+## 多出口选线与连接复用
+
+以下配置适用于同时有电信和联通出口的主机。两条线路都可用时，首选出口按 3∶1 分配。请将源 IP 和 DNS 地址换成本机的线路配置。省略 `DNSServer` 时，该线路使用系统配置的 DNS 服务器。
 
 ```go
 import (
@@ -20,7 +77,7 @@ import (
     "net/http"
     "time"
 
-    "pnHttp"
+    "github.com/sevico/pnhttp"
 )
 
 func newAPIClient() (*http.Client, error) {
@@ -59,8 +116,6 @@ defer resp.Body.Close()
 // 读取 resp.Body 并处理 resp.StatusCode。
 ```
 
-## 选线与连接复用
-
 每次 HTTP 事务先选择出口，再从该出口的连接池取得连接。加权模式使用平滑加权轮询，权重作用于首选请求次数。固定线路请求和回退尝试独立于权重计数。零权重取默认值 1。配置在创建时生效，线路名须唯一。
 
 每条配置线路使用独立的 `http.Transport`。需要查询 DNS 时，解析器绑定线路源 IP 发起查询，再用同一源 IP 建立 TCP 连接。请求保留原 URL 和 Host，HTTPS 按原域名进行 TLS 握手和证书校验，可通过 ALPN 协商 HTTP/2。传输器直接连接目标服务器。主机路由表决定绑定源 IP 后数据包经过的网卡。
@@ -96,7 +151,7 @@ transport, err := pnhttp.NewTransport(pnhttp.Config{
         FailureThreshold: 3, FailureWindow: 30 * time.Second, Cooldown: 30 * time.Second,
     },
     ActiveProbe: &pnhttp.ProbeConfig{
-        Targets: []string{"nsdc.example.com:443"}, Interval: 30 * time.Second, Timeout: 5 * time.Second,
+        Targets: []string{"api.example.com:443"}, Interval: 30 * time.Second, Timeout: 5 * time.Second,
     },
     DNSCache: &pnhttp.DNSCacheConfig{MaxTTL: time.Minute, MaxEntries: 256},
 })
@@ -142,6 +197,13 @@ defer resp.Body.Close()
 `Config.OnAttempt` 在每次线路尝试返回响应头或错误后同步调用，同一客户端的并发请求可同时进入回调。`Attempt.Route` 是线路名，空串表示系统路由。`Fallback` 表示本次属于回退，`Reused` 表示连接复用。`LocalAddr` 和 `RemoteAddr` 取自实际分配的连接，建连阶段失败时为空。`Err` 保留底层错误。
 
 ## 本地验证
+
+使用相邻目录 `../pnHttp` 中的本地源码时，在调用方代码中导入 `"github.com/sevico/pnhttp"`，然后在调用方模块目录执行以下命令。
+
+```bash
+go mod edit -require=github.com/sevico/pnhttp@v0.0.0 -replace=github.com/sevico/pnhttp=../pnHttp
+go mod tidy
+```
 
 测试通过本地 DNS、HTTP 和 HTTPS 服务观察真实源 IP。Linux 回环示例使用 `127.0.0.2` 和 `127.0.0.3`。 [可运行示例](example_test.go)
 

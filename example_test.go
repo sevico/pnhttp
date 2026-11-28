@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"time"
 
-	"pnHttp"
+	"github.com/sevico/pnhttp"
 )
 
 func ExampleNewTransport() {

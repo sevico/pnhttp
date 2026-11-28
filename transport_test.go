@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"pnHttp"
+	"github.com/sevico/pnhttp"
 )
 
 func newClient(t *testing.T, cfg pnhttp.Config) *http.Client {

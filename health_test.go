@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"pnHttp"
+	"github.com/sevico/pnhttp"
 )
 
 func TestPassiveEjectionOnlyAffectsOnePath(t *testing.T) {

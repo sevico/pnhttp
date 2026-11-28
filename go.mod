@@ -1,4 +1,4 @@
-module pnHttp
+module github.com/sevico/pnhttp
 
 go 1.22.2
 

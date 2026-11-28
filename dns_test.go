@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"pnHttp"
+	"github.com/sevico/pnhttp"
 )
 
 // A local UDP nameserver lets the tests observe the source of the DNS packet,
