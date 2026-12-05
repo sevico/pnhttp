@@ -1,20 +1,22 @@
 # pnHttp
 
-pnHttp 是一个面向公网环境的 Go HTTP 客户端库。调用第三方 API、发送 Webhook 或下载公网资源时，你可以指定请求使用的本机源 IP，然后照常用标准库的 `http.Client` 发送 HTTP 或 HTTPS 请求。
+English | [简体中文](README.zh-CN.md)
 
-服务器有多个公网出口时，可以为单次请求指定线路，也可以让请求按权重分配到各个出口。每个出口独立复用连接，业务可按需开启故障回退、健康探测和 DNS 缓存。
+pnHttp is a Go library for sending HTTP and HTTPS requests over the public internet. It plugs into the standard `http.Client` and lets you choose the local source IP for calls to third-party APIs, outgoing webhooks, and downloads.
 
-## 安装
+On a host with multiple internet connections, you can pin a request to one route or distribute requests across routes by weight. Each route has its own connection pool. Fallback, health checks, and DNS caching are opt-in.
 
-使用 Go 1.22.2 或更高版本，在调用方模块目录执行以下命令。
+## Installation
+
+Requires Go 1.22.2 or later. Run this command in your Go module directory.
 
 ```bash
 go get github.com/sevico/pnhttp
 ```
 
-## 发送第一个公网请求
+## Send a request from a specific source IP
 
-将下面的程序保存为 `main.go`，把命令中的 `192.0.2.10` 换成本机用于出网的网卡地址。程序会向目标 URL 发送 GET 请求，打印 HTTP 状态并输出响应体。若经过 NAT，公网服务看到的是 NAT 转换后的地址。
+Save the program below as `main.go`. Replace `192.0.2.10` with a source IP assigned to your host. The program sends a GET request, logs the HTTP status, and writes the response body to standard output. If the route goes through NAT, the remote server sees the translated address.
 
 ```bash
 go run main.go 192.0.2.10 https://example.com/
@@ -35,7 +37,7 @@ import (
 
 func main() {
     if len(os.Args) != 3 {
-        log.Fatal("请依次传入本机源 IP 和目标 URL")
+        log.Fatal("pass the local source IP followed by the target URL")
     }
     if err := get(os.Args[1], os.Args[2]); err != nil {
         log.Fatal(err)
@@ -64,11 +66,11 @@ func get(sourceIP, url string) error {
 }
 ```
 
-在常驻服务中，启动时创建一次 `transport` 和 `client`，后续请求共用该客户端，退出时再调用 `transport.Close()`。
+In a long-running service, create the transport and client once at startup, share the client across requests, and call `transport.Close()` at shutdown.
 
-## 多出口选线与连接复用
+## Route selection and connection reuse
 
-以下配置适用于同时有电信和联通出口的主机。两条线路都可用时，首选出口按 3∶1 分配。请将源 IP 和 DNS 地址换成本机的线路配置。省略 `DNSServer` 时，该线路使用系统配置的 DNS 服务器。
+This example uses two internet connections, China Telecom (`ct`) and China Unicom (`un`). With both routes available, `ct` is the first choice for three out of every four weighted requests. Replace the example source and DNS addresses with your own. Set `DNSServer` to an IP and port to use a specific resolver, or omit it to use the system's DNS servers for that route.
 
 ```go
 import (
@@ -101,7 +103,7 @@ func newAPIClient() (*http.Client, error) {
 }
 ```
 
-普通 `client.Get` 或 `client.Do` 按权重选线。单次请求可以通过上下文固定线路。
+Calls to `client.Get` and `client.Do` use weighted selection by default. To pin a single request to `ct`, set the route in its context.
 
 ```go
 req, err := http.NewRequestWithContext(pnhttp.WithRoute(ctx, "ct"), http.MethodGet, endpoint, nil)
@@ -113,32 +115,32 @@ if err != nil {
     return err
 }
 defer resp.Body.Close()
-// 读取 resp.Body 并处理 resp.StatusCode。
+// Read resp.Body and handle resp.StatusCode.
 ```
 
-每次 HTTP 事务先选择出口，再从该出口的连接池取得连接。加权模式使用平滑加权轮询，权重作用于首选请求次数。固定线路请求和回退尝试独立于权重计数。零权重取默认值 1。配置在创建时生效，线路名须唯一。
+pnHttp selects a route before taking a connection from that route's pool. It uses smooth weighted round robin for the first choice on each unpinned request. Pinned requests and fallback attempts do not advance the rotation. A weight of zero defaults to 1. Route names must be unique, and `NewTransport` applies the configuration at creation time.
 
-每条配置线路使用独立的 `http.Transport`。需要查询 DNS 时，解析器绑定线路源 IP 发起查询，再用同一源 IP 建立 TCP 连接。请求保留原 URL 和 Host，HTTPS 按原域名进行 TLS 握手和证书校验，可通过 ALPN 协商 HTTP/2。传输器直接连接目标服务器。主机路由表决定绑定源 IP 后数据包经过的网卡。
+Each configured route has its own `http.Transport`. When DNS is needed, pnHttp binds both the DNS query and the TCP connection to the route's source IP. The transport connects directly to the destination and preserves the request URL and Host header. HTTPS uses the original hostname for the TLS handshake and certificate verification, and can negotiate HTTP/2 via ALPN. The host's routing table determines which network interface carries the traffic.
 
-读取响应体至 EOF 并关闭可帮助 HTTP/1.1 连接复用。调用 `client.CloseIdleConnections()` 可释放各出口的空闲连接。`DisableKeepAlives` 可为需要短连接的客户端开启。
+To allow HTTP/1.1 connection reuse, read the response body to EOF and close it. Call `client.CloseIdleConnections()` to release idle connections across all routes. Set `DisableKeepAlives` if you need a new connection for each request.
 
-## 回退与超时
+## Fallback and timeouts
 
-| 请求方式 | 尝试顺序 |
+| Request mode | Attempt order |
 | --- | --- |
-| 固定线路 | 只尝试指定线路。显式开启 `FallbackToSystem` 后可再尝试系统默认路由。 |
-| 加权请求 | 默认只尝试首选线路。开启 `TryNextRoute` 后，从首选线路的下一项起，按配置顺序循环，每条线路最多尝试一次。 |
-| 系统回退 | `FallbackToSystem` 默认关闭，开启时排在已允许的配置线路之后，使用独立的连接池。 |
+| Pinned request | Try the named route only. Enable `FallbackToSystem` to allow one more attempt via the system route. |
+| Weighted request | Try the first-choice route only by default. With `TryNextRoute`, continue from the next route in configuration order, wrapping around and trying each configured route at most once. |
+| System fallback | `FallbackToSystem` is off by default. When enabled, the system route comes after all permitted configured routes and uses its own connection pool. |
 
-跨线路回退只处理取得可用连接之前的 DNS 或 TCP 建连错误。TLS 校验错误直接返回，HTTP 状态码交给调用方处理。一旦底层已为请求分配连接，pnHttp 就停止跨线路重试，即使标准库随后在同一线路重新拨号并失败。
+pnHttp can switch routes on DNS or TCP connection errors only until the underlying transport assigns a connection to the request. After that point, even a failed redial on the same route cannot trigger cross-route fallback. TLS verification errors are returned to the caller. HTTP status codes, including 503, are returned in the response.
 
-带请求体的调用需要 `Request.GetBody` 才能在下一条线路重建请求体。`http.NewRequest` 会为 `*bytes.Buffer`、`*bytes.Reader` 和 `*strings.Reader` 自动设置该函数，适合普通 JSON POST。其他请求体可由调用方提供 `GetBody`。请求体无法重建时，返回包含原线路失败原因的错误。
+To retry a request with a body on another route, pnHttp needs `Request.GetBody` to reopen it. `http.NewRequest` sets this automatically for `*bytes.Buffer`, `*bytes.Reader`, and `*strings.Reader`, which makes them convenient for JSON POST requests. For other body types, you can supply `GetBody` yourself. If the body cannot be reopened, the returned error includes the original route failure.
 
-`DNSTimeout` 限制每轮 DNS 解析，`ConnectTimeout` 限制一组候选 IP 的 TCP 建连，两者默认各 5 秒。原出口的 DNS 刷新、新地址建连以及跨线路回退，都受同一个 `http.Client.Timeout` 或请求上下文截止时间约束。取消请求会停止后续尝试。
+`DNSTimeout` limits each DNS lookup. `ConnectTimeout` limits the total time spent dialing one set of candidate IPs. Each defaults to 5 seconds. A DNS refresh on the original route, connection attempts to newly resolved IPs, and cross-route fallbacks all share the request's overall deadline, set through `http.Client.Timeout` or the request context. Canceling the request stops further attempts.
 
-## 出口健康管理与 DNS 缓存
+## Route health and DNS caching
 
-`Health`、`ActiveProbe`、`DNSCache` 均默认关闭，可按需单独开启。下面的配置使用两条线路发送已构造好的请求 `req`，第二条线路沿用系统 DNS 配置。
+`Health`, `ActiveProbe`, and `DNSCache` are off by default. You can enable each one independently. This example sends an existing request `req` using two routes. The second route uses the system's DNS settings.
 
 ```go
 transport, err := pnhttp.NewTransport(pnhttp.Config{
@@ -167,57 +169,63 @@ if err != nil {
 defer resp.Body.Close()
 ```
 
-### 被动检测、摘除和恢复
+### Passive health checks and recovery
 
-`Health: &pnhttp.HealthConfig{}` 使用默认策略。同一出口到同一目标（主机名和端口）在 30 秒内连续出现 3 次临时 DNS 错误或 TCP 建连失败，就冷却 30 秒。新的成功建连样本会清除连续失败计数。NXDOMAIN、TLS 错误、HTTP 状态码、调用方取消及总超时均不计入失败。单个目标的失败只影响该目标。若额外的本地绑定检查确认源 IP 已不可绑定，整条线路立即进入冷却。每个 Transport 默认最多跟踪 1024 个目标，可通过 `MaxTargets` 调整。达到上限时优先淘汰最久未使用的健康记录。若槽位都在等待恢复，新目标仍可发起请求，待有空位时再记录其失败。
+With `Health: &pnhttp.HealthConfig{}`, three consecutive temporary DNS errors or TCP connection failures within 30 seconds put that route into a 30-second cooldown for the affected destination (host and port). A successful new connection clears the consecutive failure count. NXDOMAIN, TLS errors, HTTP status codes, caller cancellation, and overall request timeouts are excluded from the count.
 
-冷却只筛选加权请求的**首选出口**。
+A destination failure affects only that destination. If a separate local bind check confirms the host can no longer bind the source IP, the entire route enters cooldown immediately. Each transport tracks up to 1,024 destinations by default. Set `MaxTargets` to change the limit. At capacity, pnHttp evicts the least recently used healthy entry first. If every entry is awaiting recovery, requests to new destinations can still proceed, and pnHttp can track their failures once space becomes available.
 
-| 情形 | 请求行为 |
+Cooldown affects only the **first-choice route for a weighted request**.
+
+| Situation | Behavior |
 | --- | --- |
-| A 冷却，B 可用 | 在可用出口中按原权重选择首选，固定 A 的请求仍实际尝试 A。 |
-| 首选 B 建连失败，已开启 `TryNextRoute` | 按配置顺序尝试其余出口，包括冷却中的 A。A 本次成功后仍等待恢复验证。 |
-| 所有出口都在冷却或正接受恢复验证 | 默认返回可用 `errors.Is(err, pnhttp.ErrNoHealthyRoute)` 判别的错误。开启 `FallbackToSystem` 时才使用系统默认路由。 |
-| 冷却到期 | 该路径被选中时只放行一次恢复验证，用原出口重新解析并新建 TCP 连接。成功后恢复原权重，失败后重新冷却。其他并发加权请求可选其余出口。 |
+| A is cooling down and B is available | Weighted requests choose among the available routes using their original weights. A request pinned to A still tries A. |
+| B was the first choice and failed to connect, and `TryNextRoute` is enabled | Try the remaining routes in configuration order, including A. A successful fallback through A leaves its cooldown in place until recovery is verified. |
+| All routes are cooling down or undergoing a recovery check | By default, a weighted request returns an error you can identify with `errors.Is(err, pnhttp.ErrNoHealthyRoute)`. Enabling `FallbackToSystem` allows the request to use the system route. |
+| A cooldown expires | The next time that route is selected for recovery, one check resolves the destination afresh and opens a new TCP connection from the original source IP. Success restores the original weight. Failure starts another cooldown. Other concurrent weighted requests can use the remaining routes. |
 
-### 主动探测
+### Active probes
 
-`ActiveProbe` 接受一个或多个 `host:port` 目标，IPv6 使用 `[地址]:端口`。创建 Transport 后立即按各配置线路探测一轮，此后默认每 30 秒检查，单个目标限时 5 秒。每条线路独立运行，同一线路内串行检查目标。探测直接绑定该线路源 IP，绕过 pnHttp 的 DNS 缓存，建立 TCP 连接后立即关闭。收到 HTTP 503 的服务仍可能网络可达。探测本身只建立 TCP 连接，因而无需健康检查 URL 或业务凭证。
+`ActiveProbe` accepts one or more `host:port` targets. Use `[address]:port` for IPv6 literals. Each configured route starts probing immediately and repeats every 30 seconds by default, with a 5-second timeout per target. Routes run independently and check their own targets in sequence.
 
-单独配置 `ActiveProbe` 时使用默认健康阈值，以探测结果判断状态。主动探测按连续失败的轮数计数，默认 3 轮，即使探测间隔长于被动检测窗口也能触发摘除。加上 `Health` 后也采纳真实请求的建连结果。使用完毕调用 `transport.Close()`，它会取消并等待后台探测退出、释放空闲连接。只有释放空闲连接的需求时可继续使用 `client.CloseIdleConnections()`。
+A probe uses the route's source IP, bypasses pnHttp's DNS cache, opens a TCP connection, and closes it immediately. This checks network reachability, so a service that returns HTTP 503 can still pass. No health-check URL or application credentials are needed.
 
-### DNS 缓存
+Enabling `ActiveProbe` alone uses the default health thresholds. Three consecutive failed probe rounds trigger cooldown by default, even when the probe interval exceeds the passive failure window. Enable `Health` as well to count connection outcomes from real requests. At shutdown, `transport.Close()` cancels the probes, waits for them to exit, and releases idle connections. To release idle connections while keeping the transport running, use `client.CloseIdleConnections()`.
 
-`DNSCache: &pnhttp.DNSCacheConfig{}` 为每条配置线路启用独立的正向缓存，默认每条 256 项，按最近使用淘汰。显式指定 DNS 和沿用系统 DNS 服务器的线路都适用。缓存按实际 DNS 服务器和查询区分域名与记录类型，保留完整地址集合。Go 解析器仍负责 hosts、搜索域及 UDP 截断后的 TCP 重查。系统回退使用 `net.DefaultResolver`。
+### DNS caching
 
-默认按 DNS 的有效期复用地址，取应答中地址记录、CNAME 链的最短 TTL 和 `MaxTTL` 的较小值。`MaxTTL` 默认 1 分钟。TTL 为零的地址只用于本次解析。hosts 和目标 IP 字面量沿用原解析路径。主动探测和冷却后的恢复验证都会重新解析，有效应答可供后续请求使用。
+`DNSCache: &pnhttp.DNSCacheConfig{}` gives each configured route its own cache of positive DNS answers, whether it uses `DNSServer` or the system's DNS servers. Each cache holds 256 entries by default and evicts the least recently used entry when full. Entries keep the full set of addresses and are keyed by the DNS server and question, including the domain name and record type. Go's resolver still handles hosts files, search domains, and TCP retries after truncated UDP responses. The system fallback route uses `net.DefaultResolver`.
 
-**缓存地址建连失败时，先在原出口刷新。** 新建 TCP 连接时，pnHttp 在建连预算内依次尝试缓存的候选 IP。全部失败且请求仍有时间，就用原出口的源 IP 和 DNS 配置重新解析一次。解析出新 IP 时，只尝试本轮还没试过的地址。地址相同或刷新后仍失败，才按已有回退配置处理。同一出口、同一域名、同一版缓存的并发失败共用一次刷新。
+**Default lifetime.** An entry expires at the shortest TTL among the address records and CNAME chain in the answer, capped by `MaxTTL` (1 minute by default). A zero-TTL answer is used only for the current lookup. Hosts-file entries and IP literals follow the usual resolver behavior. Active probes and recovery checks perform fresh lookups, and their cacheable answers can serve later requests.
 
-首次实时解析后建连失败，或本机无法绑定配置的源 IP 时，直接按已有回退配置处理。HTTP 503、TLS 错误和请求发送后的读写错误交给调用方处理。
+**When cached addresses fail.** When opening a connection, pnHttp tries the cached IPs within the TCP connect timeout. If they all fail and the request still has time, pnHttp resolves the hostname once more using the same source IP and DNS settings. It tries only IPs it has not already attempted. If no new IPs are available or the new attempts fail, the configured fallback policy applies. Concurrent failures on the same route, hostname, and cached answer share one refresh.
 
-**需要长时间复用地址时**，可以在传给 `NewTransport` 的 `pnhttp.Config` 上设置最长复用时间。例如，业务接受新连接最多延后 5 分钟跟随 DNS 切换时，可这样配置。
+If the first lookup already queried DNS, or the host cannot bind the source IP, a connection failure goes directly to the configured fallback policy. TLS errors, HTTP statuses such as 503, and read or write errors after sending the request do not trigger a DNS refresh.
+
+**Longer address reuse.** Set `MaxAddressAge` in the configuration passed to `NewTransport` if your application can tolerate a delay in picking up DNS changes. For example, to allow new connections to use an address for up to 5 minutes after the last valid DNS answer, use the following setting.
 
 ```go
 cfg.DNSCache = &pnhttp.DNSCacheConfig{MaxAddressAge: 5 * time.Minute}
 ```
 
-`MaxAddressAge` 为正值时，以该时长代替 TTL 和 `MaxTTL` 计算正向地址的到期时间，从最近一次实际收到有效 DNS 应答时起算。缓存命中和 HTTP 请求成功都不会续期。到期后的下一次新建连接会重新解析，已有连接仍可复用。`MaxAddressAge` 为零时遵守 DNS TTL，负值会在创建 Transport 时报错。两种模式都会清除刷新时明确返回域名不存在、无对应地址或零 TTL 的旧条目，临时 DNS 错误不会延长旧条目的期限。
+A positive `MaxAddressAge` overrides both the DNS TTL and `MaxTTL`. The lifetime starts when pnHttp receives the DNS answer. Cache hits and successful HTTP requests do not extend it. After expiry, the next new connection requires a fresh lookup. Existing pooled connections can still be reused. A zero `MaxAddressAge` follows the default TTL policy. `NewTransport` rejects negative values.
 
-## 观察实际出口
+In either mode, a fresh answer reporting NXDOMAIN, no addresses for the requested record type, or a zero TTL clears the old entry. A temporary DNS error leaves the original expiry in place.
 
-`Config.OnAttempt` 在每次线路尝试返回响应头或错误后同步调用，同一客户端的并发请求可同时进入回调。`Attempt.Route` 是线路名，空串表示系统路由。`Fallback` 表示本次属于回退，`Reused` 表示连接复用。`LocalAddr` 和 `RemoteAddr` 取自实际分配的连接，建连阶段失败时为空。`Err` 保留底层错误。
+## Inspect route attempts
 
-## 本地验证
+`Config.OnAttempt` runs synchronously after each route attempt returns response headers or an error. Concurrent requests can invoke the callback at the same time. `Attempt.Route` is the configured route name, or an empty string for the system route. `Fallback` identifies a fallback attempt and `Reused` indicates connection reuse. `LocalAddr` and `RemoteAddr` report the endpoints of the assigned connection. They are empty if dialing fails before a connection is assigned. `Err` carries the underlying error.
 
-使用相邻目录 `../pnHttp` 中的本地源码时，在调用方代码中导入 `"github.com/sevico/pnhttp"`，然后在调用方模块目录执行以下命令。
+## Local development and testing
+
+To use a local checkout in a sibling directory named `../pnHttp`, import `github.com/sevico/pnhttp` as usual and run these commands in the consuming module.
 
 ```bash
 go mod edit -require=github.com/sevico/pnhttp@v0.0.0 -replace=github.com/sevico/pnhttp=../pnHttp
 go mod tidy
 ```
 
-测试通过本地 DNS、HTTP 和 HTTPS 服务观察真实源 IP。Linux 回环示例使用 `127.0.0.2` 和 `127.0.0.3`。 [可运行示例](example_test.go)
+Run the following commands from the pnHttp checkout. The tests use local DNS, HTTP, and HTTPS servers to observe the actual source IP. The Linux loopback examples use `127.0.0.2` and `127.0.0.3`. See the [runnable Go example](example_test.go).
 
 ```bash
 go test -run '^ExampleNewTransport$' -v
